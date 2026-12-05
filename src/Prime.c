@@ -157,75 +157,92 @@ static u64 sievePrimes(primeSieveArgs* args) {
 
     u32 l1CacheSize = args->l1CacheSize * 30;
 
-    // Marks non primes up to the square root of the search cap
-    u8* isPrimeFactor = calloc(sqrtSearchCap + 1, 1);
-    for (u32 i = 3; i * i <= sqrtSearchCap; i++)
-        for (u32 j = i * i; j <= sqrtSearchCap; j += i)
+    // Marks non primes up to the fourth root of the search cap
+    u32 preSearchCap = (u32) sqrt((r64) sqrtSearchCap);
+    u8* isPrimeFactor = calloc(preSearchCap >= l1CacheSize ? preSearchCap + 1 : l1CacheSize, 1);
+    for (u32 i = 3; i * i <= preSearchCap; i++)
+        for (u32 j = i * i; j <= preSearchCap; j += i)
             isPrimeFactor[j] = 1;
 
-    /*
-    https://doi.org/10.48550/arXiv.1002.0442
+    // Adds unmarked numbers to the primes prepared to find the prime factors for the search
+    u32 preFactorAprx = primeCountBound(preSearchCap) + 4;
+    prime* prePrimes = calloc(preFactorAprx, sizeof(prime));
+    u32 preFactorCount = 0;
+    
+    for (u32 i = 3; i <= preSearchCap; i += 2)
+        if (isPrimeFactor[i] == 0)
+            prePrimes[preFactorCount++] = (prime) {.factor = i, .multiple = i * i / 2};
 
-    p(x) = the number of primes up to x
-    l(x) = x / (ln(x) - 1.1)
-
-    Remark 6.6 proves l(x) >= p(x) for x >= 60184
-    I have tested that l(x) + 2 >= p(x) - 3 for x >= 4
-
-    Table 6.8 shows smaller constants work as narrower bounds for larger x values
-    however 1.1 is acceptable for purposes of reducing memory allocation
-    */
-    u32 primeFactorAprx = sqrtSearchCap > 3 ? (u32) ((r32) sqrtSearchCap / (r32) (log(sqrtSearchCap) - 1.1)) + 2 : 0;
-
+    u32 primeFactorAprx = primeCountBound(sqrtSearchCap) + 2;
     prime* primes = calloc(primeFactorAprx, sizeof(prime));
 
     // Different counts based on prime factor size
-    u32 sectionSizeCap = MAX_SECTION_SIZE * 30;
     u32 smallFactorCount = 0;
     u32 mediumFactorCount = 0;
     u32 primeFactorCount = 0;
 
-    // Adds unmarked numbers to the prime count
-    for (u32 i = 7; i <= sqrtSearchCap; i += 2)
-        if (isPrimeFactor[i] == 0) {
-            u64 multiple = (searchStart - 1) / i + 1;
-            if (multiple < i) multiple = i;
+    u32 sectionSizeCap = MAX_SECTION_SIZE * 30;
+    u32 maxSectionSize = l1CacheSize / 30;
+
+    for (u32 i = 3; i <= sqrtSearchCap / 2; i += maxSectionSize) {
+        // Limits end of the section by its size and the square root of the search cap
+        u64 sectionSize = maxSectionSize - 1;
+        if (sectionSize > sqrtSearchCap / 2 - i) sectionSize = sqrtSearchCap / 2 - i;
+
+        // Unmarks all numbers in the section
+        memset(isPrimeFactor, 0, sectionSize + 1);
+
+        // Marks non primes up to the end of the section
+        for (u32 j = 0; j < preFactorCount; j++) {
+            u32 k = (u32) prePrimes[j].multiple;
+            if (k >= i) {
+                for (; k <= i + sectionSize; k += prePrimes[j].factor)
+                    isPrimeFactor[k - i] = 1;
+                prePrimes[j].multiple = k;
+            }
+        }
+
+        // Adds unmarked numbers to the prime count
+        for (u32 j = 0; j <= sectionSize; j++) if (isPrimeFactor[j] == 0) {
+            u64 factor = (i + j) * 2 + 1;
+            u64 multiple = (searchStart - 1) / factor + 1;
+            if (multiple < factor) multiple = factor;
 
             if (multiple % 2 == 0) multiple++;
             multiple += nextWheelMultiple[multiple % 30 / 2];
 
-            if (i * MEDIUM_PRIME_FACTOR < l1CacheSize) smallFactorCount++;
-            if (i * LARGE_PRIME_FACTOR < sectionSizeCap) {
+            if (factor * MEDIUM_PRIME_FACTOR < l1CacheSize) smallFactorCount++;
+            if (factor * LARGE_PRIME_FACTOR < sectionSizeCap) {
                 mediumFactorCount++;
-                primes[primeFactorCount].factor = i / 15;
-                primes[primeFactorCount].wheel = primeRemainderToBit[i % 30 / 2] * 8 + primeRemainderToBit[multiple % 30 / 2];
+                primes[primeFactorCount].factor = (u32) factor / 15;
+                primes[primeFactorCount].wheel = primeRemainderToBit[factor % 30 / 2] * 8 + primeRemainderToBit[multiple % 30 / 2];
             } else {
                 while (multiple % 7 == 0) {
                     multiple += 2;
                     multiple += nextWheelMultiple[multiple % 30 / 2];
                 }
-                primes[primeFactorCount].factor = i / 30;
-                primes[primeFactorCount].wheel = primeRemainderToBit[i % 30 / 2] * 48 + primeRemainderToBit210[multiple % 210 / 2];
+                primes[primeFactorCount].factor = (u32) factor / 30;
+                primes[primeFactorCount].wheel = primeRemainderToBit[factor % 30 / 2] * 48 + primeRemainderToBit210[multiple % 210 / 2];
             }
 
-            primes[primeFactorCount++].multiple = (multiple * i - 2) / 30;
+            primes[primeFactorCount++].multiple = (multiple * factor - 2) / 30;
         }
+    }
 
     // Clips the section size between l1 cache size and MAX_SECTION_SIZE
     // Can be a multiple of the l1 cache size if there are no large primes
-    u32 maxSectionSize = sqrtSearchCap * MAX_SECTION_SIZE;
-    if (mediumFactorCount && maxSectionSize < l1CacheSize * 2) maxSectionSize = l1CacheSize * 2;
-    maxSectionSize = ((maxSectionSize - 1) / l1CacheSize + 1) * l1CacheSize;
+    u64 sieveSize = sqrtSearchCap * LARGE_PRIME_FACTOR;
+    if (mediumFactorCount > smallFactorCount && sieveSize < l1CacheSize * 2) sieveSize = l1CacheSize * 2;
+    sieveSize = ((sieveSize - 1) / l1CacheSize + 1) * l1CacheSize;
 
-    if (maxSectionSize > sectionSizeCap) {
-        maxSectionSize = sectionSizeCap;
-        if (primeFactorCount == mediumFactorCount) maxSectionSize = maxSectionSize / l1CacheSize * l1CacheSize;
-    }
+    if (primeFactorCount > mediumFactorCount) sieveSize = sectionSizeCap;
+    else if (sieveSize > sectionSizeCap) sieveSize = sectionSizeCap / l1CacheSize * l1CacheSize;
 
     l1CacheSize /= 30;
-    maxSectionSize /= 30;
+    maxSectionSize = (u32) sieveSize / 30;
 
     // Allocates memory for sectioned bit arrays
+    free(prePrimes);
     free(isPrimeFactor);
     u8* isFoundPrime = malloc(maxSectionSize);
     u64 foundPrimeCount = 0;
@@ -333,7 +350,7 @@ static u64 sievePrimes(primeSieveArgs* args) {
         u32 logSectionSize = (u32) log2(MAX_SECTION_SIZE);
         for (u32 j = largeFactorCap;; j++) {
             u64 subMultiple = primes[j].multiple - i;
-            if (j == primeFactorCount || subMultiple > maxSectionSize * maxSectionDistance) {
+            if (j == primeFactorCount || subMultiple >= maxSectionSize * maxSectionDistance) {
                 largeFactorCap = j;
                 break;
             }
@@ -401,6 +418,22 @@ static u64 sievePrimes(primeSieveArgs* args) {
     free(sortedPrimesDest);
     free(isFoundPrime);
     return foundPrimeCount;
+}
+
+/*
+https://doi.org/10.48550/arXiv.1002.0442
+
+p(x) = the number of primes up to x
+l(x) = x / (ln(x) - 1.1)
+
+Remark 6.6 proves l(x) >= p(x) for x >= 60184
+I have tested that l(x) + 5 >= p(x) for x >= 4
+
+Table 6.8 shows smaller constants work as narrower bounds for larger x values
+however 1.1 is acceptable for purposes of reducing memory allocation
+*/
+static u32 primeCountBound(u32 searchCap) {
+    return searchCap > 3 ? (u32) ((r32) searchCap / (r32) (log(searchCap) - 1.1)) : 0;
 }
 
 static void sieveSmallPrimes(prime* primes, u32 smallFactorCap, u8* isFoundPrime, u64 sectionStart, u32 l1CacheSize, u64 sectionSize) {

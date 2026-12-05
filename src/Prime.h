@@ -111,5 +111,6 @@ static largeContext wheel210 [] = {
 int main(int, char* []);
 static u32 strAppendInt(u8*, u64);
 static u64 sievePrimes(primeSieveArgs*);
+static u32 primeCountBound(u32);
 static void sieveSmallPrimes(prime*, u32, u8*, u64, u32, u64);
 static void sieveMediumPrimes(prime*, u32*, prime*, u32*, u32, u8*, u64, u64);
